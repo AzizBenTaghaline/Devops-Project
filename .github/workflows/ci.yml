@@ -1,0 +1,72 @@
+name: CI/CD
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ${{ vars.DOCKERHUB_USERNAME }}/task-api
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check .
+      - run: python -m pytest -v
+
+  security:
+    needs: test
+    uses: ./.github/workflows/security.yml
+
+  publish:
+    needs: security
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build and push the image
+        env:
+          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          echo "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin
+          docker build -t "$IMAGE:$GITHUB_SHA" -t "$IMAGE:latest" .
+          docker push "$IMAGE:$GITHUB_SHA"
+          docker push "$IMAGE:latest"
+
+  deploy:
+    name: Deploy to kind
+    needs: publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Create a Kubernetes cluster
+        run: kind create cluster --wait 120s
+      - name: Deploy the published image
+        run: |
+          sed -i "s|task-api:local|$IMAGE:$GITHUB_SHA|" k8s/deployment.yaml
+          kubectl apply -f k8s/
+          kubectl rollout status deployment/task-api --timeout=180s
+      - name: Smoke test
+        run: |
+          kubectl port-forward service/task-api 8080:80 &
+          curl --retry 15 --retry-delay 1 --retry-all-errors -fsS http://localhost:8080/healthz
+          curl -fsS -X POST http://localhost:8080/tasks \
+            -H "Content-Type: application/json" -d '{"title": "Deployed by CI"}'
+      - name: Show cluster state
+        if: always()
+        run: |
+          kubectl get pods,services
+          kubectl describe pods
+          kubectl logs deployment/task-api --tail=50
