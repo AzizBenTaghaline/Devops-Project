@@ -1,0 +1,84 @@
+name: CI/CD
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/azizbentaghaline/task-api # must be lowercase
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check .
+      - run: python -m pytest -v
+
+  security:
+    needs: test
+    uses: ./.github/workflows/security.yml
+
+  publish:
+    needs: security
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build and push the image
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }} # created by GitHub for each run
+        run: |
+          echo "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker build -t "$IMAGE:$GITHUB_SHA" -t "$IMAGE:latest" .
+          docker push "$IMAGE:$GITHUB_SHA"
+          docker push "$IMAGE:latest"
+
+  deploy:
+    name: Deploy to kind
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v6
+      - name: Create a Kubernetes cluster
+        run: kind create cluster --wait 120s
+      - name: Let the cluster pull the image, even if it is private
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          kubectl create secret docker-registry ghcr --docker-server=ghcr.io \
+            --docker-username="$GITHUB_ACTOR" --docker-password="$GITHUB_TOKEN"
+          kubectl patch serviceaccount default -p '{"imagePullSecrets": [{"name": "ghcr"}]}'
+      - name: Deploy the published image
+        run: |
+          sed -i "s|task-api:local|$IMAGE:$GITHUB_SHA|" k8s/deployment.yaml
+          kubectl apply -f k8s/
+          kubectl rollout status deployment/task-api --timeout=180s
+      - name: Smoke test
+        run: |
+          kubectl port-forward service/task-api 8080:80 &
+          curl --retry 15 --retry-delay 1 --retry-all-errors -fsS http://localhost:8080/healthz
+          curl -fsS -X POST http://localhost:8080/tasks \
+            -H "Content-Type: application/json" -d '{"title": "Deployed by CI"}'
+      - name: Show cluster state
+        if: always()
+        run: |
+          kubectl get pods,services
+          kubectl describe pods
+          kubectl logs deployment/task-api --tail=50
