@@ -5,8 +5,11 @@ from itertools import count
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
+from app.observability import setup_observability
+
 app = FastAPI(title="Task API", version="1.0.0")
 app.openapi_version = "3.0.2"  # widest support among API scanners
+setup_observability(app)
 
 
 class TaskIn(BaseModel):
