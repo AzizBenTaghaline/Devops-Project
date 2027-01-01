@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 env:
-  IMAGE: ${{ vars.DOCKERHUB_USERNAME }}/task-api
+  IMAGE: ghcr.io/azizbentaghaline/task-api # must be lowercase
 
 jobs:
   test:
@@ -33,14 +33,16 @@ jobs:
     needs: security
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v6
       - name: Build and push the image
         env:
-          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }} # created by GitHub for each run
         run: |
-          echo "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin
+          echo "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker build -t "$IMAGE:$GITHUB_SHA" -t "$IMAGE:latest" .
           docker push "$IMAGE:$GITHUB_SHA"
           docker push "$IMAGE:latest"
@@ -49,10 +51,20 @@ jobs:
     name: Deploy to kind
     needs: publish
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
     steps:
       - uses: actions/checkout@v6
       - name: Create a Kubernetes cluster
         run: kind create cluster --wait 120s
+      - name: Let the cluster pull the image, even if it is private
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          kubectl create secret docker-registry ghcr --docker-server=ghcr.io \
+            --docker-username="$GITHUB_ACTOR" --docker-password="$GITHUB_TOKEN"
+          kubectl patch serviceaccount default -p '{"imagePullSecrets": [{"name": "ghcr"}]}'
       - name: Deploy the published image
         run: |
           sed -i "s|task-api:local|$IMAGE:$GITHUB_SHA|" k8s/deployment.yaml
