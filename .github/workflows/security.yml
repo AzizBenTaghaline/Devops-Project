@@ -1,0 +1,54 @@
+name: Security scans
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sast:
+    name: SAST (Bandit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements-dev.txt
+      - name: Scan source code (any finding fails the job)
+        run: |
+          mkdir -p reports
+          bandit -r app -f html -o reports/bandit.html
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: sast-report
+          path: reports/
+
+  dast:
+    name: DAST (OWASP ZAP)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Start the API
+        run: |
+          docker build -t task-api:local .
+          docker run -d --name api -p 8000:8000 task-api:local
+          curl --retry 15 --retry-delay 1 --retry-all-errors -fsS http://localhost:8000/healthz
+      - name: Scan the running API
+        # -I reports warnings without failing the job; review them in the report.
+        run: |
+          mkdir -p reports && chmod 777 reports
+          docker run --rm --network host -v "$PWD/reports:/zap/wrk:rw" \
+            ghcr.io/zaproxy/zaproxy:stable zap-api-scan.py \
+            -t http://localhost:8000/openapi.json -f openapi -r zap.html -I
+      - name: Show API logs
+        if: always()
+        run: docker logs api | tail -50
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: dast-report
+          path: reports/
