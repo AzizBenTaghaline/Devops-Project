@@ -51,5 +51,9 @@ def test_missing_task(method):
     assert getattr(client, method)("/tasks/999999").status_code == 404
 
 
+def test_update_missing_task():
+    assert client.put("/tasks/999999", json={"title": "Done"}).status_code == 404
+
+
 def test_rejects_empty_title():
     assert client.post("/tasks", json={"title": ""}).status_code == 422
